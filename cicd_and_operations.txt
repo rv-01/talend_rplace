@@ -1,0 +1,995 @@
+# ==========================================
+# CI/CD Pipeline & Operations Guide
+# ==========================================
+
+# File: .gitlab-ci.yml
+stages:
+  - validate
+  - test
+  - build
+  - deploy-dev
+  - deploy-test
+  - deploy-prod
+
+variables:
+  DOCKER_REGISTRY: "registry.company.com"
+  PROJECT_NAME: "etl-framework"
+  NAMESPACE_DEV: "etl-framework-dev"
+  NAMESPACE_TEST: "etl-framework-test"
+  NAMESPACE_PROD: "etl-framework-prod"
+
+# Validation Stage
+validate-configs:
+  stage: validate
+  image: python:3.10
+  script:
+    - pip install pyyaml jsonschema
+    - python scripts/validate_all_configs.py
+  rules:
+    - changes:
+        - configs/**/*.yaml
+
+validate-schema:
+  stage: validate
+  image: python:3.10
+  script:
+    - pip install -r docker/requirements.txt
+    - python -m pytest tests/unit/test_config_validator.py -v
+  artifacts:
+    reports:
+      junit: test-results.xml
+
+# Test Stage
+unit-tests:
+  stage: test
+  image: python:3.10
+  services:
+    - mysql:8.0
+  variables:
+    MYSQL_ROOT_PASSWORD: testpass
+    MYSQL_DATABASE: test_etl
+  script:
+    - pip install -r docker/requirements.txt
+    - pip install pytest pytest-cov pytest-mock
+    - python tests/test_runner.py --type unit
+  coverage: '/TOTAL.+ ([0-9]{1,3}%)/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+      junit: test-results.xml
+
+integration-tests:
+  stage: test
+  image: python:3.10
+  services:
+    - mysql:8.0
+  variables:
+    MYSQL_ROOT_PASSWORD: testpass
+    MYSQL_DATABASE: test_etl
+  script:
+    - pip install -r docker/requirements.txt
+    - pip install pytest pytest-mock
+    - python tests/test_runner.py --type integration
+  artifacts:
+    reports:
+      junit: test-results.xml
+
+security-scan:
+  stage: test
+  image: python:3.10
+  script:
+    - pip install safety bandit
+    - safety check --file docker/requirements.txt
+    - bandit -r etl_framework/ -f json -o bandit-report.json
+  artifacts:
+    reports:
+      security:
+        - bandit-report.json
+  allow_failure: true
+
+# Build Stage
+build-airflow-image:
+  stage: build
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -f docker/Dockerfile.airflow -t $DOCKER_REGISTRY/$PROJECT_NAME/airflow:$CI_COMMIT_SHA .
+    - docker push $DOCKER_REGISTRY/$PROJECT_NAME/airflow:$CI_COMMIT_SHA
+    - docker tag $DOCKER_REGISTRY/$PROJECT_NAME/airflow:$CI_COMMIT_SHA $DOCKER_REGISTRY/$PROJECT_NAME/airflow:latest
+    - docker push $DOCKER_REGISTRY/$PROJECT_NAME/airflow:latest
+  only:
+    - main
+    - develop
+
+# Development Deployment
+deploy-dev:
+  stage: deploy-dev
+  image: alpine/helm:latest
+  script:
+    - helm upgrade --install etl-framework-dev helm/etl-framework 
+      --namespace $NAMESPACE_DEV 
+      --create-namespace
+      --set image.tag=$CI_COMMIT_SHA
+      --set environment=dev
+      --values helm/values-dev.yaml
+  environment:
+    name: development
+    url: https://airflow-dev.company.com
+  only:
+    - develop
+
+# Test Environment Deployment
+deploy-test:
+  stage: deploy-test
+  image: alpine/helm:latest
+  script:
+    - helm upgrade --install etl-framework-test helm/etl-framework 
+      --namespace $NAMESPACE_TEST 
+      --create-namespace
+      --set image.tag=$CI_COMMIT_SHA
+      --set environment=test
+      --values helm/values-test.yaml
+  environment:
+    name: test
+    url: https://airflow-test.company.com
+  when: manual
+  only:
+    - main
+
+# Production Deployment
+deploy-prod:
+  stage: deploy-prod
+  image: alpine/helm:latest
+  script:
+    - helm upgrade --install etl-framework-prod helm/etl-framework 
+      --namespace $NAMESPACE_PROD 
+      --create-namespace
+      --set image.tag=$CI_COMMIT_SHA
+      --set environment=prod
+      --values helm/values-prod.yaml
+  environment:
+    name: production
+    url: https://airflow.company.com
+  when: manual
+  only:
+    - main
+
+---
+# File: helm/etl-framework/Chart.yaml
+apiVersion: v2
+name: etl-framework
+description: A Helm chart for ETL Framework with Airflow and Spark
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+dependencies:
+  - name: postgresql
+    version: 12.1.2
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled
+  - name: redis
+    version: 17.3.7
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+
+---
+# File: helm/etl-framework/values.yaml
+# Default values for etl-framework
+global:
+  imageRegistry: "registry.company.com"
+  
+replicaCount: 1
+
+image:
+  repository: etl-framework/airflow
+  pullPolicy: IfNotPresent
+  tag: "latest"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Airflow Configuration
+airflow:
+  executor: KubernetesExecutor
+  fernetKey: ""
+  webserverSecretKey: ""
+  
+  webserver:
+    replicas: 1
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+      requests:
+        cpu: 500m
+        memory: 1Gi
+    
+  scheduler:
+    replicas: 1
+    resources:
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+      requests:
+        cpu: 500m
+        memory: 1Gi
+
+  # Database configuration
+  database:
+    type: postgresql
+    host: ""
+    port: 5432
+    name: airflow
+    user: airflow
+    password: ""
+
+# Spark Configuration
+spark:
+  operator:
+    enabled: true
+    image:
+      repository: gcr.io/spark-operator/spark-operator
+      tag: v1beta2-1.3.8-3.1.1
+    
+  defaults:
+    image: apache/spark:3.4.1
+    driverMemory: "1g"
+    executorMemory: "1g"
+    executorInstances: 2
+
+# Storage Configuration
+storage:
+  dags:
+    size: 10Gi
+    storageClass: nfs-client
+  logs:
+    size: 50Gi
+    storageClass: nfs-client
+  data:
+    size: 500Gi
+    storageClass: nfs-client
+
+# Security
+security:
+  networkPolicies:
+    enabled: true
+  podSecurityPolicy:
+    enabled: true
+  rbac:
+    enabled: true
+
+# Monitoring
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+  grafana:
+    dashboards:
+      enabled: true
+
+# External Dependencies
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: "airflow123"
+    database: "airflow"
+    username: "airflow"
+    password: "airflow123"
+  primary:
+    persistence:
+      size: 50Gi
+
+redis:
+  enabled: false  # Not needed for KubernetesExecutor
+
+# Environment-specific overrides
+environments:
+  dev:
+    airflow:
+      webserver:
+        replicas: 1
+    spark:
+      defaults:
+        executorInstances: 1
+  test:
+    airflow:
+      webserver:
+        replicas: 1
+    spark:
+      defaults:
+        executorInstances: 2
+  prod:
+    airflow:
+      webserver:
+        replicas: 2
+      scheduler:
+        replicas: 2
+    spark:
+      defaults:
+        executorInstances: 4
+
+---
+# File: helm/etl-framework/templates/deployment-webserver.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "etl-framework.fullname" . }}-webserver
+  labels:
+    {{- include "etl-framework.labels" . | nindent 4 }}
+    component: webserver
+spec:
+  replicas: {{ .Values.airflow.webserver.replicas }}
+  selector:
+    matchLabels:
+      {{- include "etl-framework.selectorLabels" . | nindent 6 }}
+      component: webserver
+  template:
+    metadata:
+      labels:
+        {{- include "etl-framework.selectorLabels" . | nindent 8 }}
+        component: webserver
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "etl-framework.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: webserver
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: AIRFLOW__CORE__EXECUTOR
+              value: {{ .Values.airflow.executor }}
+            - name: AIRFLOW__CORE__SQL_ALCHEMY_CONN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etl-framework.fullname" . }}-secrets
+                  key: sql_alchemy_conn
+            - name: AIRFLOW__CORE__FERNET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etl-framework.fullname" . }}-secrets
+                  key: fernet_key
+            - name: AIRFLOW__WEBSERVER__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etl-framework.fullname" . }}-secrets
+                  key: webserver_secret_key
+          command: ["airflow", "webserver"]
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.airflow.webserver.resources | nindent 12 }}
+          volumeMounts:
+            - name: dags
+              mountPath: /opt/airflow/dags
+            - name: logs
+              mountPath: /opt/airflow/logs
+            - name: config
+              mountPath: /opt/airflow/airflow.cfg
+              subPath: airflow.cfg
+      volumes:
+        - name: dags
+          persistentVolumeClaim:
+            claimName: {{ include "etl-framework.fullname" . }}-dags
+        - name: logs
+          persistentVolumeClaim:
+            claimName: {{ include "etl-framework.fullname" . }}-logs
+        - name: config
+          configMap:
+            name: {{ include "etl-framework.fullname" . }}-config
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+---
+# File: scripts/validate_all_configs.py
+#!/usr/bin/env python3
+"""
+Validate all pipeline configurations in the configs directory
+"""
+import sys
+import os
+from pathlib import Path
+import yaml
+from jsonschema import validate, ValidationError
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Add framework to path
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'etl_framework'))
+
+from etl_framework.config.schema_validator import ConfigValidator
+
+def validate_config_file(config_path: Path) -> bool:
+    """Validate a single configuration file"""
+    try:
+        logger.info(f"Validating {config_path}")
+        config = ConfigValidator.load_config(str(config_path))
+        logger.info(f"✓ {config_path} is valid")
+        return True
+    except ValidationError as e:
+        logger.error(f"✗ {config_path} validation failed: {e.message}")
+        return False
+    except Exception as e:
+        logger.error(f"✗ {config_path} failed to load: {str(e)}")
+        return False
+
+def main():
+    """Validate all configuration files"""
+    config_dir = Path("configs/pipelines")
+    
+    if not config_dir.exists():
+        logger.error(f"Configuration directory {config_dir} does not exist")
+        sys.exit(1)
+    
+    config_files = list(config_dir.rglob("*.yaml")) + list(config_dir.rglob("*.yml"))
+    
+    if not config_files:
+        logger.warning("No configuration files found")
+        sys.exit(0)
+    
+    logger.info(f"Found {len(config_files)} configuration files")
+    
+    valid_count = 0
+    invalid_count = 0
+    
+    for config_file in config_files:
+        if validate_config_file(config_file):
+            valid_count += 1
+        else:
+            invalid_count += 1
+    
+    logger.info(f"\nValidation Summary:")
+    logger.info(f"Valid configs: {valid_count}")
+    logger.info(f"Invalid configs: {invalid_count}")
+    
+    if invalid_count > 0:
+        logger.error(f"Configuration validation failed!")
+        sys.exit(1)
+    else:
+        logger.info(f"All configurations are valid!")
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()
+
+---
+# File: scripts/deploy.sh
+#!/bin/bash
+
+# ETL Framework Deployment Script
+set -e
+
+ENVIRONMENT=${1:-dev}
+NAMESPACE="etl-framework-${ENVIRONMENT}"
+HELM_RELEASE="etl-framework-${ENVIRONMENT}"
+
+echo "Deploying ETL Framework to ${ENVIRONMENT} environment..."
+
+# Validate environment
+if [[ ! "$ENVIRONMENT" =~ ^(dev|test|prod)$ ]]; then
+    echo "Error: Environment must be one of: dev, test, prod"
+    exit 1
+fi
+
+# Check prerequisites
+if ! command -v helm &> /dev/null; then
+    echo "Error: Helm is required but not installed"
+    exit 1
+fi
+
+if ! command -v kubectl &> /dev/null; then
+    echo "Error: kubectl is required but not installed"
+    exit 1
+fi
+
+# Create namespace if it doesn't exist
+kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+# Generate secrets if they don't exist
+if ! kubectl get secret etl-framework-secrets -n "$NAMESPACE" &> /dev/null; then
+    echo "Generating secrets..."
+    
+    # Generate Fernet key
+    FERNET_KEY=$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+    
+    # Generate webserver secret
+    WEBSERVER_SECRET=$(openssl rand -base64 32)
+    
+    # Create secret
+    kubectl create secret generic etl-framework-secrets \
+        --from-literal=fernet_key="$FERNET_KEY" \
+        --from-literal=webserver_secret_key="$WEBSERVER_SECRET" \
+        --from-literal=sql_alchemy_conn="postgresql://airflow:airflow123@etl-framework-${ENVIRONMENT}-postgresql:5432/airflow" \
+        -n "$NAMESPACE"
+fi
+
+# Deploy with Helm
+echo "Deploying with Helm..."
+helm upgrade --install "$HELM_RELEASE" helm/etl-framework \
+    --namespace "$NAMESPACE" \
+    --values "helm/values-${ENVIRONMENT}.yaml" \
+    --wait \
+    --timeout 10m
+
+# Wait for pods to be ready
+echo "Waiting for pods to be ready..."
+kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=etl-framework -n "$NAMESPACE" --timeout=300s
+
+# Get service URLs
+WEBSERVER_URL=$(kubectl get ingress etl-framework-webserver -n "$NAMESPACE" -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo "Not configured")
+
+echo ""
+echo "Deployment completed successfully!"
+echo "Environment: $ENVIRONMENT"
+echo "Namespace: $NAMESPACE"
+echo "Webserver URL: https://$WEBSERVER_URL"
+echo ""
+echo "To access the Airflow UI:"
+echo "kubectl port-forward svc/etl-framework-webserver 8080:8080 -n $NAMESPACE"
+echo "Then open: http://localhost:8080"
+
+---
+# File: scripts/backup.sh
+#!/bin/bash
+
+# ETL Framework Backup Script
+set -e
+
+ENVIRONMENT=${1:-prod}
+BACKUP_DATE=$(date +%Y%m%d_%H%M%S)
+BACKUP_DIR="/backup/etl-framework"
+NAMESPACE="etl-framework-${ENVIRONMENT}"
+
+echo "Starting backup for environment: $ENVIRONMENT"
+
+# Create backup directory
+mkdir -p "$BACKUP_DIR/$BACKUP_DATE"
+
+# Backup PostgreSQL database
+echo "Backing up PostgreSQL database..."
+kubectl exec -n "$NAMESPACE" deployment/etl-framework-postgresql -- pg_dump -U airflow airflow > "$BACKUP_DIR/$BACKUP_DATE/airflow_db.sql"
+
+# Backup configuration files
+echo "Backing up configurations..."
+kubectl get configmap -n "$NAMESPACE" -o yaml > "$BACKUP_DIR/$BACKUP_DATE/configmaps.yaml"
+kubectl get secret -n "$NAMESPACE" -o yaml > "$BACKUP_DIR/$BACKUP_DATE/secrets.yaml"
+
+# Backup persistent volumes
+echo "Backing up DAGs..."
+kubectl exec -n "$NAMESPACE" deployment/etl-framework-webserver -- tar czf - /opt/airflow/dags > "$BACKUP_DIR/$BACKUP_DATE/dags.tar.gz"
+
+echo "Backing up logs..."
+kubectl exec -n "$NAMESPACE" deployment/etl-framework-webserver -- tar czf - /opt/airflow/logs > "$BACKUP_DIR/$BACKUP_DATE/logs.tar.gz"
+
+# Create backup manifest
+cat > "$BACKUP_DIR/$BACKUP_DATE/manifest.txt" << EOF
+ETL Framework Backup
+Date: $BACKUP_DATE
+Environment: $ENVIRONMENT
+Namespace: $NAMESPACE
+Files:
+- airflow_db.sql: PostgreSQL database dump
+- configmaps.yaml: Kubernetes ConfigMaps
+- secrets.yaml: Kubernetes Secrets
+- dags.tar.gz: Airflow DAGs
+- logs.tar.gz: Airflow logs
+EOF
+
+# Compress backup
+cd "$BACKUP_DIR"
+tar czf "etl-framework-${ENVIRONMENT}-${BACKUP_DATE}.tar.gz" "$BACKUP_DATE"
+rm -rf "$BACKUP_DATE"
+
+echo "Backup completed: $BACKUP_DIR/etl-framework-${ENVIRONMENT}-${BACKUP_DATE}.tar.gz"
+
+# Optional: Upload to cloud storage
+if [[ -n "$AWS_S3_BUCKET" ]]; then
+    echo "Uploading to S3..."
+    aws s3 cp "etl-framework-${ENVIRONMENT}-${BACKUP_DATE}.tar.gz" "s3://$AWS_S3_BUCKET/etl-framework-backups/"
+fi
+
+---
+# File: scripts/monitoring/setup_monitoring.sh
+#!/bin/bash
+
+# Setup monitoring for ETL Framework
+set -e
+
+NAMESPACE="etl-framework-monitoring"
+
+echo "Setting up monitoring for ETL Framework..."
+
+# Create monitoring namespace
+kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+# Add Prometheus Helm repo
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update
+
+# Deploy Prometheus
+echo "Deploying Prometheus..."
+helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
+    --namespace "$NAMESPACE" \
+    --values monitoring/prometheus-values.yaml \
+    --wait
+
+# Deploy custom Grafana dashboards
+echo "Setting up Grafana dashboards..."
+kubectl apply -f monitoring/grafana-dashboards.yaml -n "$NAMESPACE"
+
+# Deploy AlertManager rules
+echo "Setting up AlertManager rules..."
+kubectl apply -f monitoring/alert-rules.yaml -n "$NAMESPACE"
+
+# Get Grafana admin password
+GRAFANA_PASSWORD=$(kubectl get secret prometheus-grafana -n "$NAMESPACE" -o jsonpath="{.data.admin-password}" | base64 --decode)
+
+echo ""
+echo "Monitoring setup completed!"
+echo "Grafana URL: http://localhost:3000 (after port-forwarding)"
+echo "Username: admin"
+echo "Password: $GRAFANA_PASSWORD"
+echo ""
+echo "To access Grafana:"
+echo "kubectl port-forward svc/prometheus-grafana 3000:80 -n $NAMESPACE"
+
+---
+# File: monitoring/prometheus-values.yaml
+# Prometheus configuration for ETL Framework monitoring
+prometheus:
+  prometheusSpec:
+    retention: 30d
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: nfs-client
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 100Gi
+    
+    additionalScrapeConfigs:
+      - job_name: 'airflow-webserver'
+        static_configs:
+          - targets: ['etl-framework-webserver:8080']
+        metrics_path: '/admin/metrics'
+        scrape_interval: 30s
+      
+      - job_name: 'spark-operator'
+        static_configs:
+          - targets: ['spark-operator-webhook:8080']
+        metrics_path: '/metrics'
+        scrape_interval: 30s
+
+grafana:
+  adminPassword: admin123
+  persistence:
+    type: pvc
+    enabled: true
+    storageClassName: nfs-client
+    size: 10Gi
+  
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+      - name: 'etl-framework'
+        orgId: 1
+        folder: 'ETL Framework'
+        type: file
+        disableDeletion: false
+        editable: true
+        options:
+          path: /var/lib/grafana/dashboards/etl-framework
+  
+  dashboards:
+    etl-framework:
+      etl-overview:
+        gnetId: 12345
+        revision: 1
+        datasource: Prometheus
+
+alertmanager:
+  config:
+    global:
+      smtp_smarthost: 'smtp.company.com:587'
+      smtp_from: 'alerts@company.com'
+    
+    route:
+      group_by: ['alertname']
+      group_wait: 10s
+      group_interval: 10s
+      repeat_interval: 1h
+      receiver: 'web.hook'
+      routes:
+      - match:
+          severity: critical
+        receiver: 'critical-alerts'
+    
+    receivers:
+    - name: 'web.hook'
+      webhook_configs:
+      - url: 'http://webhook-service:5000/alerts'
+    
+    - name: 'critical-alerts'
+      email_configs:
+      - to: 'data-team@company.com'
+        subject: 'Critical ETL Alert: {{ .GroupLabels.alertname }}'
+        body: |
+          {{ range .Alerts }}
+          Alert: {{ .Annotations.summary }}
+          Description: {{ .Annotations.description }}
+          {{ end }}
+
+---
+# File: monitoring/alert-rules.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: etl-framework-alerts
+  namespace: etl-framework-monitoring
+spec:
+  groups:
+  - name: etl-framework
+    rules:
+    - alert: AirflowWebserverDown
+      expr: up{job="airflow-webserver"} == 0
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Airflow webserver is down"
+        description: "Airflow webserver has been down for more than 1 minute"
+    
+    - alert: AirflowSchedulerDown
+      expr: airflow_scheduler_heartbeat > 300
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Airflow scheduler is not responding"
+        description: "Airflow scheduler heartbeat is older than 5 minutes"
+    
+    - alert: ETLPipelineFailures
+      expr: increase(airflow_dag_run_failed_total[1h]) > 5
+      for: 0m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High number of ETL pipeline failures"
+        description: "More than 5 DAG runs have failed in the last hour"
+    
+    - alert: DataQualityFailures
+      expr: increase(etl_dq_failures_total[1h]) > 10
+      for: 0m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High number of data quality failures"
+        description: "More than 10 DQ checks have failed in the last hour"
+    
+    - alert: SparkJobLongRunning
+      expr: spark_application_duration_seconds > 3600
+      for: 0m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Spark job running for too long"
+        description: "Spark job {{ $labels.application_name }} has been running for more than 1 hour"
+
+---
+# File: docs/OPERATIONS.md
+# ETL Framework Operations Guide
+
+## Daily Operations
+
+### Monitoring Dashboard Access
+- **Airflow UI**: https://airflow.company.com
+- **Grafana**: https://grafana.company.com/d/etl-framework
+- **Prometheus**: https://prometheus.company.com
+
+### Health Checks
+```bash
+# Check all pods are running
+kubectl get pods -n etl-framework-prod
+
+# Check Airflow scheduler heartbeat
+kubectl logs deployment/etl-framework-scheduler -n etl-framework-prod | grep heartbeat
+
+# Check recent DAG runs
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  airflow dags list --output table
+```
+
+### Log Access
+```bash
+# Airflow logs
+kubectl logs deployment/etl-framework-scheduler -n etl-framework-prod -f
+
+# Specific DAG run logs
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  airflow tasks logs sales_customer_orders process_csv_file 2024-01-01
+```
+
+## Troubleshooting
+
+### Common Issues
+
+#### 1. DAG Not Appearing in UI
+```bash
+# Check DAG syntax
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  python /opt/airflow/dags/dag_factory_runner.py
+
+# Check configuration files
+kubectl get configmap pipeline-configs -n etl-framework-prod -o yaml
+```
+
+#### 2. Database Connection Issues
+```bash
+# Test database connectivity
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  airflow connections test mysql_prod
+
+# Check secrets
+kubectl get secret database-secrets -n etl-framework-prod -o yaml
+```
+
+#### 3. Spark Job Failures
+```bash
+# Check Spark operator logs
+kubectl logs deployment/spark-operator -n etl-framework-prod
+
+# List Spark applications
+kubectl get sparkapplications -n etl-framework-prod
+
+# Get Spark application details
+kubectl describe sparkapplication <app-name> -n etl-framework-prod
+```
+
+### Performance Issues
+
+#### High Memory Usage
+```bash
+# Check resource usage
+kubectl top pods -n etl-framework-prod
+
+# Scale up if needed
+kubectl scale deployment etl-framework-webserver --replicas=2 -n etl-framework-prod
+```
+
+#### Long-Running Jobs
+```bash
+# Kill long-running task
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  airflow tasks kill sales_customer_orders process_csv_file 2024-01-01
+```
+
+## Maintenance
+
+### Weekly Tasks
+- Review failed DAG runs
+- Check disk usage on persistent volumes
+- Verify backup completion
+- Review data quality metrics
+
+### Monthly Tasks
+- Update Helm charts
+- Review and update resource allocations
+- Clean up old logs and data
+- Security patches
+
+### Backup and Recovery
+```bash
+# Manual backup
+./scripts/backup.sh prod
+
+# Restore from backup
+./scripts/restore.sh prod /backup/etl-framework-prod-20240101_120000.tar.gz
+```
+
+## Scaling
+
+### Horizontal Scaling
+```bash
+# Scale webserver
+kubectl scale deployment etl-framework-webserver --replicas=3 -n etl-framework-prod
+
+# Scale scheduler (if using CeleryExecutor)
+kubectl scale deployment etl-framework-scheduler --replicas=2 -n etl-framework-prod
+```
+
+### Vertical Scaling
+```yaml
+# Update Helm values
+airflow:
+  webserver:
+    resources:
+      limits:
+        cpu: 2000m
+        memory: 4Gi
+```
+
+## Security
+
+### Certificate Renewal
+```bash
+# Check certificate expiry
+kubectl get certificate -n etl-framework-prod
+
+# Force renewal
+kubectl delete certificate etl-framework-tls -n etl-framework-prod
+```
+
+### Access Control
+```bash
+# Create new user
+kubectl exec deployment/etl-framework-webserver -n etl-framework-prod -- \
+  airflow users create --username newuser --firstname First --lastname Last \
+  --role Viewer --email newuser@company.com --password password123
+```
+
+## Emergency Procedures
+
+### Complete System Restart
+```bash
+# Scale down all components
+kubectl scale deployment --all --replicas=0 -n etl-framework-prod
+
+# Wait for pods to terminate
+kubectl get pods -n etl-framework-prod
+
+# Scale back up
+kubectl scale deployment etl-framework-webserver --replicas=2 -n etl-framework-prod
+kubectl scale deployment etl-framework-scheduler --replicas=1 -n etl-framework-prod
+```
+
+### Disaster Recovery
+1. Restore from latest backup
+2. Verify database connectivity
+3. Check configuration integrity
+4. Restart all services
+5. Verify critical pipelines
+
+## Contact Information
+- **Data Platform Team**: data-platform@company.com
+- **On-Call Engineer**: +1-555-ETL-HELP
+- **Slack Channel**: #etl-framework-support

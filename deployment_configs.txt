@@ -1,0 +1,1013 @@
+# ==========================================
+# Deployment Configurations & Setup Guide
+# ==========================================
+
+# File: kubernetes/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: etl-framework
+  labels:
+    name: etl-framework
+
+---
+# File: kubernetes/airflow-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow-webserver
+  namespace: etl-framework
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: airflow-webserver
+  template:
+    metadata:
+      labels:
+        app: airflow-webserver
+    spec:
+      containers:
+      - name: webserver
+        image: apache/airflow:2.7.1-python3.10
+        ports:
+        - containerPort: 8080
+        env:
+        - name: AIRFLOW__CORE__EXECUTOR
+          value: "KubernetesExecutor"
+        - name: AIRFLOW__CORE__SQL_ALCHEMY_CONN
+          valueFrom:
+            secretKeyRef:
+              name: airflow-secrets
+              key: sql_alchemy_conn
+        - name: AIRFLOW__CORE__FERNET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: airflow-secrets
+              key: fernet_key
+        - name: AIRFLOW__WEBSERVER__SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: airflow-secrets
+              key: webserver_secret_key
+        - name: AIRFLOW__KUBERNETES__NAMESPACE
+          value: "etl-framework"
+        - name: AIRFLOW__KUBERNETES__WORKER_CONTAINER_REPOSITORY
+          value: "apache/airflow"
+        - name: AIRFLOW__KUBERNETES__WORKER_CONTAINER_TAG
+          value: "2.7.1-python3.10"
+        volumeMounts:
+        - name: dags-volume
+          mountPath: /opt/airflow/dags
+        - name: logs-volume
+          mountPath: /opt/airflow/logs
+        - name: plugins-volume
+          mountPath: /opt/airflow/plugins
+        - name: etl-framework-code
+          mountPath: /opt/airflow/etl_framework
+      volumes:
+      - name: dags-volume
+        persistentVolumeClaim:
+          claimName: airflow-dags-pvc
+      - name: logs-volume
+        persistentVolumeClaim:
+          claimName: airflow-logs-pvc
+      - name: plugins-volume
+        persistentVolumeClaim:
+          claimName: airflow-plugins-pvc
+      - name: etl-framework-code
+        configMap:
+          name: etl-framework-code
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow-scheduler
+  namespace: etl-framework
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: airflow-scheduler
+  template:
+    metadata:
+      labels:
+        app: airflow-scheduler
+    spec:
+      containers:
+      - name: scheduler
+        image: apache/airflow:2.7.1-python3.10
+        env:
+        - name: AIRFLOW__CORE__EXECUTOR
+          value: "KubernetesExecutor"
+        - name: AIRFLOW__CORE__SQL_ALCHEMY_CONN
+          valueFrom:
+            secretKeyRef:
+              name: airflow-secrets
+              key: sql_alchemy_conn
+        - name: AIRFLOW__CORE__FERNET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: airflow-secrets
+              key: fernet_key
+        command: ["airflow", "scheduler"]
+        volumeMounts:
+        - name: dags-volume
+          mountPath: /opt/airflow/dags
+        - name: logs-volume
+          mountPath: /opt/airflow/logs
+        - name: etl-framework-code
+          mountPath: /opt/airflow/etl_framework
+      volumes:
+      - name: dags-volume
+        persistentVolumeClaim:
+          claimName: airflow-dags-pvc
+      - name: logs-volume
+        persistentVolumeClaim:
+          claimName: airflow-logs-pvc
+      - name: etl-framework-code
+        configMap:
+          name: etl-framework-code
+
+---
+# File: kubernetes/spark-operator.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark-operator
+  namespace: etl-framework
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: spark-operator
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["*"]
+- apiGroups: [""]
+  resources: ["services", "configmaps", "secrets"]
+  verbs: ["create", "get", "delete", "update"]
+- apiGroups: ["extensions", "apps"]
+  resources: ["deployments"]
+  verbs: ["*"]
+- apiGroups: ["sparkoperator.k8s.io"]
+  resources: ["sparkapplications", "scheduledsparkapplications"]
+  verbs: ["*"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: spark-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: spark-operator
+subjects:
+- kind: ServiceAccount
+  name: spark-operator
+  namespace: etl-framework
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-operator
+  namespace: etl-framework
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spark-operator
+  template:
+    metadata:
+      labels:
+        app: spark-operator
+    spec:
+      serviceAccountName: spark-operator
+      containers:
+      - name: spark-operator
+        image: gcr.io/spark-operator/spark-operator:v1beta2-1.3.8-3.1.1
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8080
+        - containerPort: 8081
+        args:
+        - -v=2
+        - -logtostderr
+        - -namespace=etl-framework
+        - -enable-batch-scheduler=true
+        - -enable-metrics=true
+        - -metrics-labels=app_type
+        - -metrics-port=10254
+        - -metrics-endpoint=/metrics
+        - -metrics-prefix=spark_operator_
+
+---
+# File: kubernetes/persistent-volumes.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: airflow-dags-pvc
+  namespace: etl-framework
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: nfs-client
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: airflow-logs-pvc
+  namespace: etl-framework
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+  storageClassName: nfs-client
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: airflow-plugins-pvc
+  namespace: etl-framework
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: nfs-client
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-landing-pvc
+  namespace: etl-framework
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 500Gi
+  storageClassName: nfs-client
+
+---
+# File: kubernetes/secrets.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: airflow-secrets
+  namespace: etl-framework
+type: Opaque
+data:
+  # Base64 encoded values - replace with actual values
+  sql_alchemy_conn: cG9zdGdyZXNxbCt1c2VyOi8vYWlyZmxvdzphaXJmbG93QHBvc3RncmVzOjU0MzIvYWlyZmxvdw==
+  fernet_key: WW91ckZlcm5ldEtleUhlcmU=
+  webserver_secret_key: WW91cldlYnNlcnZlclNlY3JldEtleQ==
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: database-secrets
+  namespace: etl-framework
+type: Opaque
+data:
+  mysql_host: bXlzcWwtaG9zdA==
+  mysql_user: ZXRsX3VzZXI=
+  mysql_password: ZXRsX3Bhc3N3b3Jk
+  oracle_host: b3JhY2xlLWhvc3Q=
+  oracle_user: ZXRsX3VzZXI=
+  oracle_password: ZXRsX3Bhc3N3b3Jk
+
+---
+# File: kubernetes/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow-webserver
+  namespace: etl-framework
+spec:
+  selector:
+    app: airflow-webserver
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: ClusterIP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spark-operator-webhook
+  namespace: etl-framework
+spec:
+  selector:
+    app: spark-operator
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+
+---
+# File: kubernetes/configmaps.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: etl-framework-config
+  namespace: etl-framework
+data:
+  airflow.cfg: |
+    [core]
+    dags_folder = /opt/airflow/dags
+    base_log_folder = /opt/airflow/logs
+    plugins_folder = /opt/airflow/plugins
+    executor = KubernetesExecutor
+    parallelism = 32
+    max_active_runs_per_dag = 16
+    load_examples = False
+    
+    [kubernetes]
+    namespace = etl-framework
+    airflow_configmap = etl-framework-config
+    worker_container_repository = apache/airflow
+    worker_container_tag = 2.7.1-python3.10
+    delete_worker_pods = True
+    delete_worker_pods_on_failure = False
+    
+    [webserver]
+    base_url = http://localhost:8080
+    web_server_port = 8080
+    
+    [email]
+    email_backend = airflow.utils.email.send_email_smtp
+    
+    [smtp]
+    smtp_host = smtp.company.com
+    smtp_starttls = True
+    smtp_ssl = False
+    smtp_port = 587
+    smtp_mail_from = etl-framework@company.com
+
+---
+# File: docker/Dockerfile.airflow
+FROM apache/airflow:2.7.1-python3.10
+
+USER root
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+
+# Install Python dependencies
+COPY requirements.txt /requirements.txt
+RUN pip install --no-cache-dir -r /requirements.txt
+
+# Copy ETL framework code
+COPY etl_framework /opt/airflow/etl_framework
+COPY dags /opt/airflow/dags
+
+# Set PYTHONPATH
+ENV PYTHONPATH="/opt/airflow/etl_framework:$PYTHONPATH"
+
+---
+# File: docker/requirements.txt
+apache-airflow[kubernetes,postgres,mysql]==2.7.1
+pyspark==3.4.1
+cx_Oracle==8.3.0
+PyMySQL==1.1.0
+pandas==2.0.3
+sqlalchemy==1.4.48
+pyyaml==6.0.1
+jsonschema==4.19.0
+great-expectations==0.17.12
+
+---
+# File: dags/dag_factory_runner.py
+"""
+Dynamic DAG generation from configuration files
+"""
+import os
+import glob
+from pathlib import Path
+import sys
+
+# Add framework to path
+sys.path.append('/opt/airflow/etl_framework')
+
+from etl_framework.config.schema_validator import ConfigValidator
+from etl_framework.airflow.dag_factory import create_etl_dag
+
+# Configuration directory
+CONFIG_DIR = Path("/opt/airflow/configs/pipelines")
+
+# Generate DAGs from configuration files
+for config_file in CONFIG_DIR.rglob("*.yaml"):
+    try:
+        # Load and validate configuration
+        config = ConfigValidator.load_config(str(config_file))
+        
+        # Create DAG
+        dag_id = f"etl_{config['dataset']['id']}"
+        globals()[dag_id] = create_etl_dag(config)
+        
+    except Exception as e:
+        print(f"Failed to create DAG from {config_file}: {str(e)}")
+
+---
+# File: setup/install.sh
+#!/bin/bash
+
+# ETL Framework Installation Script
+
+set -e
+
+echo "Installing ETL Framework on OpenShift..."
+
+# Check if oc CLI is available
+if ! command -v oc &> /dev/null; then
+    echo "OpenShift CLI (oc) is required but not installed. Please install it first."
+    exit 1
+fi
+
+# Create namespace
+echo "Creating namespace..."
+oc apply -f kubernetes/namespace.yaml
+
+# Create secrets (you need to update these with real values)
+echo "Creating secrets..."
+oc apply -f kubernetes/secrets.yaml
+
+# Create persistent volumes
+echo "Creating persistent volumes..."
+oc apply -f kubernetes/persistent-volumes.yaml
+
+# Create config maps
+echo "Creating config maps..."
+oc apply -f kubernetes/configmaps.yaml
+
+# Deploy Spark Operator
+echo "Deploying Spark Operator..."
+oc apply -f kubernetes/spark-operator.yaml
+
+# Wait for Spark Operator to be ready
+echo "Waiting for Spark Operator to be ready..."
+oc wait --for=condition=available --timeout=300s deployment/spark-operator -n etl-framework
+
+# Deploy Airflow
+echo "Deploying Airflow..."
+oc apply -f kubernetes/airflow-deployment.yaml
+
+# Create services
+echo "Creating services..."
+oc apply -f kubernetes/services.yaml
+
+# Wait for Airflow to be ready
+echo "Waiting for Airflow to be ready..."
+oc wait --for=condition=available --timeout=300s deployment/airflow-webserver -n etl-framework
+oc wait --for=condition=available --timeout=300s deployment/airflow-scheduler -n etl-framework
+
+# Initialize Airflow database
+echo "Initializing Airflow database..."
+oc exec -n etl-framework deployment/airflow-webserver -- airflow db init
+
+# Create Airflow admin user
+echo "Creating Airflow admin user..."
+oc exec -n etl-framework deployment/airflow-webserver -- airflow users create \
+    --username admin \
+    --firstname Admin \
+    --lastname User \
+    --role Admin \
+    --email admin@company.com \
+    --password admin123
+
+# Create database connections
+echo "Setting up Airflow connections..."
+oc exec -n etl-framework deployment/airflow-webserver -- airflow connections add \
+    --conn-id mysql_prod \
+    --conn-type mysql \
+    --conn-host mysql-service \
+    --conn-port 3306 \
+    --conn-login etl_user \
+    --conn-password etl_password \
+    --conn-schema production
+
+oc exec -n etl-framework deployment/airflow-webserver -- airflow connections add \
+    --conn-id oracle_prod \
+    --conn-type oracle \
+    --conn-host oracle-service \
+    --conn-port 1521 \
+    --conn-login etl_user \
+    --conn-password etl_password \
+    --conn-schema production
+
+echo "Installation completed successfully!"
+echo "Access Airflow UI at: http://$(oc get route airflow-webserver -n etl-framework -o jsonpath='{.spec.host}')"
+echo "Username: admin"
+echo "Password: admin123"
+
+---
+# File: configs/pipelines/sales/customer_orders.yaml
+# Sample pipeline configuration
+dataset:
+  id: "sales_customer_orders"
+  domain: "sales"
+  name: "customer_orders"
+  description: "Daily customer order transactions from POS system"
+  owner_email: "data-team@company.com"
+
+source:
+  type: "csv"
+  landing_path: "/data/landing/sales/customer_orders"
+  file_pattern: "customer_orders_*.csv"
+  delimiter: ","
+  header: true
+  encoding: "utf-8"
+  archive_path: "/data/archive/sales/customer_orders"
+
+target:
+  database: "mysql"
+  connection_id: "mysql_prod"
+  schema: "sales_db"
+
+tables:
+  raw:
+    name: "raw_sales_customer_orders"
+    create_if_not_exists: true
+  cur:
+    name: "cur_sales_customer_orders"
+    create_if_not_exists: true
+  gold:
+    name: "gold_sales_order_summary"
+    create_if_not_exists: true
+
+schema:
+  - name: "order_id"
+    type: "string"
+    nullable: false
+    description: "Unique order identifier"
+  - name: "customer_id"
+    type: "integer"
+    nullable: false
+    description: "Customer identifier"
+  - name: "order_date"
+    type: "date"
+    nullable: false
+    format: "yyyy-MM-dd"
+    description: "Order placement date"
+  - name: "order_amount"
+    type: "decimal"
+    precision: 10
+    scale: 2
+    nullable: false
+    description: "Total order amount"
+  - name: "product_category"
+    type: "string"
+    nullable: true
+    description: "Primary product category"
+  - name: "sales_rep_id"
+    type: "integer"
+    nullable: true
+    description: "Sales representative identifier"
+  - name: "payment_method"
+    type: "string"
+    nullable: true
+    description: "Payment method used"
+
+business_logic:
+  primary_keys: ["order_id"]
+  business_keys: ["order_id", "customer_id"]
+  scd_type: "SCD1"
+  deduplication_strategy: "last_occurrence"
+
+transformations:
+  - name: "standardize_product_category"
+    type: "lookup"
+    column: "product_category"
+    mapping:
+      "Electronics": "ELECTRONICS"
+      "Clothing": "APPAREL"
+      "Books": "BOOKS"
+      "Home & Garden": "HOME_GARDEN"
+  - name: "calculate_order_year"
+    type: "derived"
+    expression: "YEAR(order_date)"
+    target_column: "order_year"
+  - name: "standardize_payment_method"
+    type: "lookup"
+    column: "payment_method"
+    mapping:
+      "CC": "CREDIT_CARD"
+      "Cash": "CASH"
+      "Check": "CHECK"
+
+data_quality:
+  - name: "row_count_check"
+    type: "row_count"
+    severity: "critical"
+    config:
+      min_rows: 100
+      max_variance_percent: 20
+  - name: "order_amount_range"
+    type: "range"
+    column: "order_amount"
+    severity: "warning"
+    config:
+      min_value: 0.01
+      max_value: 10000.00
+  - name: "order_id_uniqueness"
+    type: "uniqueness"
+    column: "order_id"
+    severity: "critical"
+  - name: "required_fields"
+    type: "non_null"
+    columns: ["order_id", "customer_id", "order_date", "order_amount"]
+    severity: "critical"
+  - name: "valid_payment_methods"
+    type: "custom"
+    severity: "warning"
+    config:
+      query: "SELECT COUNT(*) FROM {table} WHERE payment_method NOT IN ('CREDIT_CARD', 'CASH', 'CHECK', 'DEBIT_CARD')"
+      expected_value: 0
+
+aggregations:
+  - name: "daily_order_summary"
+    group_by: ["order_date", "product_category"]
+    measures:
+      - name: "total_orders"
+        expression: "COUNT(*)"
+      - name: "total_amount"
+        expression: "SUM(order_amount)"
+      - name: "avg_order_value"
+        expression: "AVG(order_amount)"
+      - name: "unique_customers"
+        expression: "COUNT(DISTINCT customer_id)"
+
+schedule:
+  cron: "0 6 * * *"  # Daily at 6 AM
+  catchup: false
+  max_active_runs: 1
+  retries: 2
+  retry_delay_minutes: 5
+
+notifications:
+  on_success: false
+  on_failure: true
+  on_dq_failure: true
+  recipients: ["data-team@company.com", "sales-team@company.com"]
+
+sla:
+  expected_duration_minutes: 30
+  alert_after_minutes: 45
+
+environments:
+  dev:
+    target:
+      connection_id: "mysql_dev"
+    schedule:
+      cron: "0 */6 * * *"  # Every 6 hours in dev
+  test:
+    target:
+      connection_id: "mysql_test"
+    notifications:
+      recipients: ["dev-team@company.com"]
+
+---
+# File: setup/database_setup.sql
+-- Control Database Setup Script
+-- Run this on your control database (MySQL/PostgreSQL)
+
+-- Create control schema
+CREATE SCHEMA IF NOT EXISTS etl_ctrl;
+
+-- Use control schema
+USE etl_ctrl;
+
+-- Run tracking and orchestration
+CREATE TABLE run_ledger (
+    run_id VARCHAR(50) PRIMARY KEY,
+    dag_id VARCHAR(100) NOT NULL,
+    dataset_name VARCHAR(100) NOT NULL,
+    batch_id VARCHAR(50) NOT NULL,
+    run_date DATE NOT NULL,
+    start_time TIMESTAMP NOT NULL,
+    end_time TIMESTAMP,
+    status VARCHAR(20) NOT NULL,
+    source_file_path VARCHAR(500),
+    source_file_size BIGINT,
+    raw_row_count BIGINT,
+    cur_row_count BIGINT,
+    gold_row_count BIGINT,
+    error_message TEXT,
+    created_by VARCHAR(50) DEFAULT 'etl_framework',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_dataset_date (dataset_name, run_date),
+    INDEX idx_status (status),
+    INDEX idx_run_date (run_date)
+);
+
+-- Dataset registry and metadata
+CREATE TABLE dataset_registry (
+    dataset_id VARCHAR(100) PRIMARY KEY,
+    domain VARCHAR(50) NOT NULL,
+    dataset_name VARCHAR(100) NOT NULL,
+    description TEXT,
+    owner_email VARCHAR(100),
+    config_path VARCHAR(500),
+    target_database VARCHAR(50),
+    raw_table_name VARCHAR(100),
+    cur_table_name VARCHAR(100),
+    gold_table_name VARCHAR(100),
+    business_keys JSON,
+    scd_type VARCHAR(10),
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_domain (domain),
+    INDEX idx_active (is_active)
+);
+
+-- Data quality rules definition
+CREATE TABLE dq_rules (
+    rule_id VARCHAR(100) PRIMARY KEY,
+    dataset_id VARCHAR(100) NOT NULL,
+    rule_name VARCHAR(100) NOT NULL,
+    rule_type VARCHAR(50) NOT NULL,
+    rule_config JSON,
+    severity VARCHAR(20) NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (dataset_id) REFERENCES dataset_registry(dataset_id),
+    INDEX idx_dataset_severity (dataset_id, severity),
+    INDEX idx_active (is_active)
+);
+
+-- Data quality results tracking
+CREATE TABLE dq_results (
+    result_id VARCHAR(100) PRIMARY KEY,
+    run_id VARCHAR(50) NOT NULL,
+    rule_id VARCHAR(100) NOT NULL,
+    dataset_id VARCHAR(100) NOT NULL,
+    rule_name VARCHAR(100) NOT NULL,
+    expected_value VARCHAR(100),
+    actual_value VARCHAR(100),
+    status VARCHAR(20) NOT NULL,
+    error_details TEXT,
+    execution_time_ms BIGINT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (run_id) REFERENCES run_ledger(run_id),
+    FOREIGN KEY (rule_id) REFERENCES dq_rules(rule_id),
+    INDEX idx_run_status (run_id, status),
+    INDEX idx_dataset_status (dataset_id, status, created_at)
+);
+
+-- Data lineage tracking
+CREATE TABLE lineage_edges (
+    lineage_id VARCHAR(100) PRIMARY KEY,
+    run_id VARCHAR(50) NOT NULL,
+    source_type VARCHAR(50) NOT NULL,
+    source_name VARCHAR(200) NOT NULL,
+    target_type VARCHAR(50) NOT NULL,
+    target_name VARCHAR(200) NOT NULL,
+    transformation_type VARCHAR(50),
+    row_count BIGINT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (run_id) REFERENCES run_ledger(run_id),
+    INDEX idx_run_lineage (run_id),
+    INDEX idx_source_target (source_name, target_name)
+);
+
+-- Process monitoring and alerts
+CREATE TABLE process_alerts (
+    alert_id VARCHAR(100) PRIMARY KEY,
+    run_id VARCHAR(50),
+    alert_type VARCHAR(50) NOT NULL,
+    severity VARCHAR(20) NOT NULL,
+    message TEXT NOT NULL,
+    recipient_list JSON,
+    sent_at TIMESTAMP,
+    acknowledged_at TIMESTAMP,
+    acknowledged_by VARCHAR(100),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_severity_sent (severity, sent_at),
+    INDEX idx_alert_type (alert_type, created_at)
+);
+
+-- Create views for monitoring
+CREATE VIEW v_pipeline_health AS
+SELECT 
+    dataset_name,
+    DATE(run_date) as run_date,
+    COUNT(*) as total_runs,
+    SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) as successful_runs,
+    SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed_runs,
+    AVG(TIMESTAMPDIFF(MINUTE, start_time, end_time)) as avg_duration_minutes,
+    MAX(updated_at) as last_run_time
+FROM run_ledger 
+WHERE run_date >= DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY)
+GROUP BY dataset_name, DATE(run_date)
+ORDER BY dataset_name, run_date DESC;
+
+CREATE VIEW v_data_quality_summary AS
+SELECT 
+    dr.dataset_id,
+    dr.rule_name,
+    dr.severity,
+    COUNT(*) as total_executions,
+    SUM(CASE WHEN dqr.status = 'PASSED' THEN 1 ELSE 0 END) as passed_count,
+    SUM(CASE WHEN dqr.status = 'FAILED' THEN 1 ELSE 0 END) as failed_count,
+    ROUND(SUM(CASE WHEN dqr.status = 'PASSED' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) as success_rate
+FROM dq_rules dr
+LEFT JOIN dq_results dqr ON dr.rule_id = dqr.rule_id
+WHERE dqr.created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 30 DAY)
+GROUP BY dr.dataset_id, dr.rule_name, dr.severity
+ORDER BY dr.dataset_id, dr.severity, dr.rule_name;
+
+-- Grant permissions (adjust as needed)
+-- CREATE USER 'etl_user'@'%' IDENTIFIED BY 'secure_password';
+-- GRANT SELECT, INSERT, UPDATE ON etl_ctrl.* TO 'etl_user'@'%';
+-- FLUSH PRIVILEGES;
+
+---
+# File: monitoring/grafana-dashboard.json
+{
+  "dashboard": {
+    "id": null,
+    "title": "ETL Framework Monitoring",
+    "tags": ["etl", "airflow", "spark"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Pipeline Success Rate (Last 30 Days)",
+        "type": "stat",
+        "targets": [
+          {
+            "expr": "SELECT dataset_name, ROUND(AVG(CASE WHEN status = 'SUCCESS' THEN 100 ELSE 0 END), 2) as success_rate FROM run_ledger WHERE run_date >= DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY) GROUP BY dataset_name",
+            "format": "table"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percent",
+            "min": 0,
+            "max": 100
+          }
+        }
+      },
+      {
+        "id": 2,
+        "title": "Daily Pipeline Runs",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "SELECT run_date, COUNT(*) as total_runs, SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) as successful_runs FROM run_ledger GROUP BY run_date ORDER BY run_date",
+            "format": "time_series"
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "title": "Data Quality Failures (Last 7 Days)",
+        "type": "table",
+        "targets": [
+          {
+            "expr": "SELECT dataset_id, rule_name, COUNT(*) as failure_count FROM dq_results WHERE status = 'FAILED' AND created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 7 DAY) GROUP BY dataset_id, rule_name ORDER BY failure_count DESC",
+            "format": "table"
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "title": "Pipeline Duration Trends",
+        "type": "timeseries",
+        "targets": [
+          {
+            "expr": "SELECT dataset_name, run_date, AVG(TIMESTAMPDIFF(MINUTE, start_time, end_time)) as avg_duration FROM run_ledger WHERE status = 'SUCCESS' GROUP BY dataset_name, run_date ORDER BY run_date",
+            "format": "time_series"
+          }
+        ]
+      }
+    ],
+    "time": {
+      "from": "now-30d",
+      "to": "now"
+    },
+    "refresh": "5m"
+  }
+}
+
+---
+# File: README.md
+# ETL Framework - Airflow + PySpark
+
+A production-ready, config-driven ETL framework that replaces Talend with Apache Airflow orchestration and PySpark processing.
+
+## Features
+
+- **Config-Driven**: Define pipelines with YAML, no code changes needed
+- **Data Quality**: Built-in DQ checks with configurable rules and thresholds
+- **Audit & Lineage**: Comprehensive tracking of data movement and transformations
+- **SCD Support**: Slowly Changing Dimensions (SCD1/SCD2) out of the box
+- **Scalable**: Kubernetes-native with Spark for big data processing
+- **Monitoring**: Integrated observability with metrics and alerts
+
+## Architecture
+
+The framework follows a layered data architecture:
+- **RAW Layer**: Unmodified data from source systems
+- **CUR Layer**: Typed, cleaned, and deduplicated data
+- **GOLD Layer**: Aggregated, business-ready data
+
+## Quick Start
+
+1. **Prerequisites**
+   - OpenShift/Kubernetes cluster
+   - NFS storage or equivalent
+   - MySQL/Oracle target databases
+
+2. **Installation**
+   ```bash
+   git clone <repository>
+   cd etl-framework
+   chmod +x setup/install.sh
+   ./setup/install.sh
+   ```
+
+3. **Configure Pipeline**
+   ```bash
+   # Copy sample configuration
+   cp configs/pipelines/sales/customer_orders.yaml configs/pipelines/your_domain/your_dataset.yaml
+   
+   # Edit configuration for your needs
+   vi configs/pipelines/your_domain/your_dataset.yaml
+   ```
+
+4. **Deploy Configuration**
+   ```bash
+   # Update ConfigMap with new pipeline
+   oc create configmap pipeline-configs --from-file=configs/pipelines/ -n etl-framework
+   
+   # Restart Airflow scheduler to pick up new DAGs
+   oc rollout restart deployment/airflow-scheduler -n etl-framework
+   ```
+
+## Configuration Example
+
+```yaml
+dataset:
+  id: "sales_customer_orders"
+  domain: "sales"
+  name: "customer_orders"
+  owner_email: "data-team@company.com"
+
+source:
+  type: "csv"
+  landing_path: "/data/landing/sales/customer_orders"
+  file_pattern: "customer_orders_*.csv"
+
+target:
+  database: "mysql"
+  connection_id: "mysql_prod"
+
+data_quality:
+  - name: "row_count_check"
+    type: "row_count"
+    severity: "critical"
+    config:
+      min_rows: 100
+      max_variance_percent: 20
+```
+
+## Monitoring
+
+Access monitoring dashboards:
+- **Airflow UI**: Pipeline execution and logs
+- **Grafana**: Metrics and performance monitoring
+- **Control Tables**: Audit trails and data quality results
+
+## Support
+
+For issues and questions:
+1. Check the documentation in `/docs`
+2. Review logs in Airflow UI
+3. Query control tables for audit information
+4. Contact the data platform team
