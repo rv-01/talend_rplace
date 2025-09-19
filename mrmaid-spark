@@ -1,0 +1,93 @@
+flowchart LR
+    %% Source Systems (Left Side)
+    subgraph Sources ["🗂️ Data Sources"]
+        direction TB
+        S1["📄 CSV/Flat Files<br/>(SFTP/SharePoint Export)"]
+        S2["🗄️ Oracle/MySQL<br/>(Operational Systems)"]
+        L1["💾 Landing Bucket/NFS<br/>(ODF NooBaa S3 or NFS PV)"]
+    end
+    
+    %% OpenShift Enterprise Platform (Center)
+    subgraph OSE ["🏢 OpenShift Enterprise Platform"]
+        direction TB
+        
+        %% Development & Deployment
+        subgraph DevOps ["⚙️ DevOps Pipeline"]
+            direction LR
+            G["📝 Git Repository<br/>(PySpark Code + Helm/K8s Manifests)"]
+            CI["🔄 CI/CD Pipeline<br/>(Tekton/ArgoCD)<br/>Build & Deploy"]
+        end
+        
+        %% Orchestration Layer
+        subgraph Orchestration ["🎯 Orchestration Layer"]
+            direction LR
+            SCH["⏰ Scheduler<br/>(Apache Airflow or CronJobs)"]
+            SPO["⚡ Apache Spark Operator<br/>(SparkApplication CRD)"]
+        end
+        
+        %% Processing Layer  
+        subgraph Processing ["🔧 Processing Layer"]
+            direction TB
+            SPJ["🐍 PySpark Jobs<br/>(Containerized Applications)"]
+            SEC["🔐 Secrets & Config<br/>(OpenShift Secrets/ConfigMaps)"]
+        end
+        
+        %% Observability
+        subgraph Observability ["📊 Observability & Governance"]
+            direction LR
+            MON["📈 Monitoring & Logging<br/>(EFK + Prometheus + Grafana)"]
+            AUD["📋 Audit & Metadata DB<br/>(Data Lineage & Job Status)"]
+        end
+    end
+    
+    %% Target Systems (Right Side)
+    subgraph Targets ["🎯 Target Systems"]
+        direction TB
+        T1["🗄️ Oracle/MySQL<br/>(Curated/Serving Layer)"]
+        T2["📊 Parquet/Delta Lake<br/>(Analytics Storage on ODF)"]
+    end
+    
+    %% Data Flow Connections (Left to Right)
+    S1 -->|"📤 Batch File Drop"| L1
+    S2 -->|"🔗 JDBC Extract"| SPJ
+    L1 -->|"📖 File Read"| SPJ
+    
+    %% DevOps Flow (Within OpenShift)
+    G --> CI
+    CI -->|"🚀 Deploy"| SCH
+    CI -->|"📦 Container Images"| SPJ
+    
+    %% Orchestration Flow (Within OpenShift)
+    SCH -->|"▶️ Submit SparkApplication"| SPO
+    SPO -->|"🎬 Launch Jobs"| SPJ
+    
+    %% Configuration & Security (Within OpenShift)
+    SEC -->|"🔑 Inject Config"| SPJ
+    
+    %% Data Output Flow (OpenShift to Targets)
+    SPJ -->|"💾 Write Curated Data"| T1
+    SPJ -->|"📈 Write Analytics Data"| T2
+    
+    %% Monitoring & Governance (Within OpenShift)
+    SPJ -.->|"📊 Metrics & Logs"| MON
+    SPJ -->|"📝 Lineage & Status"| AUD
+    MON -.->|"🚨 Alerts"| SCH
+    
+    %% Styling - White background with color-coded important components
+    classDef sourceStyle fill:#ff5722,stroke:#d84315,stroke-width:3px,color:#ffffff
+    classDef landingStyle fill:#ff9800,stroke:#f57c00,stroke-width:3px,color:#ffffff
+    classDef devopsStyle fill:#2196f3,stroke:#1565c0,stroke-width:3px,color:#ffffff
+    classDef orchestrationStyle fill:#9c27b0,stroke:#7b1fa2,stroke-width:3px,color:#ffffff
+    classDef processStyle fill:#e91e63,stroke:#c2185b,stroke-width:4px,color:#ffffff
+    classDef observabilityStyle fill:#607d8b,stroke:#455a64,stroke-width:3px,color:#ffffff
+    classDef targetStyle fill:#4caf50,stroke:#388e3c,stroke-width:3px,color:#ffffff
+    classDef defaultStyle fill:#ffffff,stroke:#666666,stroke-width:2px,color:#333333
+    
+    class S1,S2 sourceStyle
+    class L1 landingStyle
+    class G,CI devopsStyle
+    class SCH,SPO orchestrationStyle
+    class SPJ processStyle
+    class MON,AUD observabilityStyle
+    class SEC defaultStyle
+    class T1,T2 targetStyle
